@@ -35,6 +35,8 @@ CPU_FRAC = 0.80        # bagian CPU limit yang boleh dipakai
 WALL_FRAC = 0.80       # bagian wall-time limit yang boleh dipakai
 MARGIN = 0.30          # VM timbangan harus > (1 + MARGIN) x completion VM lain (pemberat sudah ditimbang)
 MARGIN_PRIOR = 0.80    # ... bila pemberat belum ditimbang (galat estimasi ~40%)
+SLA_MULT = 2.5         # pengali bobot SLA di objective SA
+SA_SHARE = 0.45        # minimal bagian jatah CPU untuk SA final
 EXTRA_ROUNDS = 1       # putaran timbangan tambahan bila FE & CPU cukup
 
 
@@ -555,9 +557,10 @@ def solve(problem, evaluate, rng):
                 best["f"], best["sol"] = f, s
         return out
 
-    def optimise(L, secs):
-        """SA di surrogate dengan durasi L, mulai dari EDD + list scheduling."""
-        mdl = Model(P, L)
+    def optimise(L, secs, sla_mult=SLA_MULT):
+        """SA di surrogate dengan durasi L, mulai dari EDD + list scheduling. Bobot SLA diperbesar
+        (sla_mult) karena deadline juga dinilai di Compliance; eksperimen: Q tidak turun, K naik."""
+        mdl = Model(P, L, sla_mult)
         mdl.load(mct(mdl, sorted(range(n), key=lambda i: key0[i])), key0)
         return anneal(mdl, rng, time.process_time() + secs, 10 ** 9, 0.003, 0.00003)
 
@@ -641,6 +644,7 @@ def solve(problem, evaluate, rng):
                     b.obs[i] = f
                 pos += len(chunk)
 
+        c_probe, w_probe = time.process_time(), time.monotonic()
         # tahap A: grup VM 1-core paling lambat (pemberat belum ditimbang -> margin besar)
         slow_t = min((P.mips[p], P.ram[p]) for p in groups1) if groups1 else None
         gA = {p: v for p, v in groups1.items() if (P.mips[p], P.ram[p]) == slow_t}
@@ -658,11 +662,19 @@ def solve(problem, evaluate, rng):
             bases = bases + bB
             L = robust_invert(Model(P, L), bases, prior)
         log(f"[probe] {sum(len(b.obs) for b in bases)} probe, FE {evaluate.used}, cpu {time.process_time() - t0:.1f}s")
+        cpu_round = time.process_time() - c_probe   # biaya satu putaran timbangan (CPU & wall)
+        wall_round = time.monotonic() - w_probe
 
-        # ---- putaran timbangan tambahan (budget normal): VM timbangan lain -> galat pembulatan independen
+        # ---- putaran timbangan tambahan: VM timbangan lain -> galat pembulatan independen. Hanya bila FE
+        # cukup DAN sesudahnya SA final masih kebagian >= SA_SHARE dari jatah CPU (wall time juga dihitung,
+        # karena di server evaluasi FE memakan wall time).
         for r in range(1, EXTRA_ROUNDS + 1):
             need = sum(len(b.obs) for b in bases) + 8
-            if evaluate.remaining < need + 50 or cpu_left() < 0.55 * (t_end - t0):
+            sa_need = SA_SHARE * (t_end - t0)
+            cpu_after = t_end - time.process_time() - 1.2 * cpu_round
+            wall_after = (w_end - time.monotonic() - 1.2 * wall_round) / 1.5
+            if evaluate.remaining < need + 50 or min(cpu_after, wall_after) < sa_need:
+                log(f"[round {r}] dilewati (FE/waktu tidak cukup)")
                 break
             model = Model(P, L)
             known = set(range(n))

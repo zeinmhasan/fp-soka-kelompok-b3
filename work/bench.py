@@ -31,7 +31,12 @@ ALL = ["P-G-T", "P-G-N", "P-R-T", "P-R-N", "P-S-T", "P-S-N"]
 
 def run_one(solver: Path, iid: str, seed: int, time_scale: float) -> dict:
     pub = KIT / "instances" / f"{iid}.json"
+    if not pub.exists():
+        pub = Path(__file__).with_name("synth") / f"{iid}.json"
     inst = Instance.load(pub)
+    # time_scale < 1 meniru server yang lebih lambat: jatah CPU & wall diperkecil
+    inst.limits = dict(inst.limits)
+    inst.limits["cpu_time_limit_s"] = inst.limits.get("cpu_time_limit_s", 30) * time_scale
     with tempfile.TemporaryDirectory() as td:
         wd = Path(td)
         shutil.copy(solver, wd / solver.name)
@@ -45,7 +50,7 @@ def run_one(solver: Path, iid: str, seed: int, time_scale: float) -> dict:
     return {
         "inst": iid, "seed": seed, "status": res.status, "fe": res.fe_used, "budget": inst.limits["budget_fe"],
         "wall": round(time.time() - t0, 1), "fitness": res.fitness, "metrics": res.metrics,
-        "checkpoints": res.checkpoints, "measure": meas, "anchors": d["anchors"], "refs": d["compliance_refs"],
+        "checkpoints": res.checkpoints, "measure": meas, "anchors": d.get("anchors"), "refs": d.get("compliance_refs"),
         "final_source": res.final_source, "stderr": res.stderr_tail[-1500:], "message": res.message,
     }
 
@@ -73,6 +78,13 @@ def main() -> None:
     tot = {"Q": [], "S": [], "E": [], "K": []}
     for iid in insts:
         rs = [r for r in results if r["inst"] == iid]
+        if rs[0]["anchors"] is None:
+            for r in rs:
+                print(f"{iid:6} {r['seed']:>4} {r['status']:6} {r['fe']:>6}/{r['budget']:<5} {r['wall']:>6} "
+                      f"{r['fitness']:>8.4f}  late {r['metrics'].get('sla_violations', -1)}")
+                if a.show_stderr or r["status"] != "OK":
+                    print("   ", r["message"], "\n   ", r["stderr"].replace("\n", "\n    "))
+            continue
         for r in rs:
             q = quality(r["fitness"], r["anchors"])
             k = compliance(r["measure"], r["refs"])
@@ -91,6 +103,8 @@ def main() -> None:
         tot["Q"].append(Q), tot["S"].append(S), tot["E"].append(E), tot["K"].append(K)
         total = 0.6 * Q + 0.1 * S + 0.15 * E + 0.15 * K
         print(f"  -> {iid}: median {median(fits):.4f}  Q {Q:.1f}  S {S:.1f}  E {E:.1f}  K {K:.1f}  = {total:.1f}")
+    if not tot["Q"]:
+        return
     avg = {c: sum(v) / len(v) for c, v in tot.items()}
     nilai = 0.6 * avg["Q"] + 0.1 * avg["S"] + 0.15 * avg["E"] + 0.15 * avg["K"]
     print(f"\nRATA-RATA  Q {avg['Q']:.1f}  S {avg['S']:.1f}  E {avg['E']:.1f}  K {avg['K']:.1f}  ->  nilai ~ {nilai:.1f}")

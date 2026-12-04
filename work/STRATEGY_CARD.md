@@ -1,6 +1,6 @@
 # Draf Strategy card — B-3
 
-**Nama algoritma (usulan):** Timbangan Task (VM Pemberat) + Inversi Bayesian + SA
+**Nama algoritma (usulan):** Ballast-Weighing Task Identification + Bayesian Inversion + Simulated Annealing
 **Kategori:** Hybrid
 
 ## Ide utama algoritma

@@ -37,7 +37,7 @@ MARGIN = 0.30          # VM timbangan harus > (1 + MARGIN) x completion VM lain 
 MARGIN_PRIOR = 0.80    # ... bila pemberat belum ditimbang (galat estimasi ~40%)
 SLA_MULT = 2.5         # pengali bobot SLA di objective SA
 SA_SHARE = 0.45        # minimal bagian jatah CPU untuk SA final
-EXTRA_ROUNDS = 1       # putaran timbangan tambahan bila FE & CPU cukup
+EXTRA_ROUNDS = 2       # putaran timbangan tambahan bila FE & CPU cukup
 
 
 def log(*a):
@@ -58,7 +58,7 @@ def prior_lengths(est):
     L = [0.0] * n
     for r, i in enumerate(order):
         b = min(int((r + 0.5) / n * 20), 19)
-        L[i] = est[i] * _INV_R[b]
+        L[i] = max(est[i] * _INV_R[b], 1.0)
     return L
 
 
@@ -300,6 +300,8 @@ def anneal(model, rng, t_stop, iters, T0, T1, p_swap=0.3, p_key=0.15, p_crit=0.3
             i = rr(n)
         r = rnd()
         if r < p_key:
+            if dl[i] == math.inf:      # tanpa deadline: urutan tidak diubah (prio harus bilangan hingga)
+                continue
             ck = m.key[i]
             nk = dl[i] + DEFER if ck <= dl[i] + 1.0 else dl[i]
             if nk == ck or nk != nk:
@@ -634,7 +636,7 @@ def solve(problem, evaluate, rng):
                 if limit == 0:
                     # checkpoint sudah dekat: optimasi singkat dengan info sementara, lalu evaluasi
                     L = invert(Model(P, L), all_bases, prior, sweeps=4)
-                    f_s, s_ = optimise(L, 0.08 * cpu_left())
+                    f_s, s_ = optimise(L, 0.15 * cpu_left())
                     ev([s_])
                     log(f"[interim] FE {evaluate.used} best {best['f']:.4f} cpu {time.process_time() - t0:.1f}s")
                     continue

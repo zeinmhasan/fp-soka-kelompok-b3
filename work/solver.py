@@ -1,0 +1,542 @@
+"""SOKA Judge - Hybrid Task Scheduling 2026 - kelompok B-3.
+
+Ide: durasi aktual task tidak diketahui, tetapi evaluator menjawab fitness yang dihitung dengan rumus yang
+kita ketahui persis. Jadi kita bisa "menimbang" task satu per satu:
+
+  1. Prior (0 FE)    : estimasi dikoreksi dengan tabel galat calibration.json -> durasi awal L.
+  2. Jadwal awal     : list scheduling + simulated annealing (SA) di surrogate -> 1 FE untuk dievaluasi.
+  3. Timbangan (FE)  : jadwal dasar dibuat sedemikian rupa sehingga satu VM lambat (VM timbangan) jelas
+                       menjadi VM penentu makespan, dan satu VM dikosongkan (beban minimum = 0). Probe untuk
+                       task i = jadwal dasar + task i dipindah ke ujung antrean VM timbangan. Selisih fitness
+                       probe dan jadwal dasar hampir seluruhnya berasal dari durasi task i.
+  4. Inversi (0 FE)  : untuk setiap probe, cari L_i sehingga selisih fitness PREDIKSI (simulator kita, rumus
+                       sama dengan evaluator) = selisih fitness HASIL EVALUATOR. Diulang beberapa putaran
+                       (Gauss-Seidel) karena besaran agregat (rata-rata beban, dsb.) ikut bergantung pada L.
+  5. Optimasi (0 FE) : SA di surrogate yang sudah memakai durasi hasil timbangan; kandidat terbaik dievaluasi.
+
+Log ditulis ke stderr.
+"""
+import os
+
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+
+import math
+import sys
+import time
+from bisect import insort
+
+from soka_sdk import BudgetExhausted, run
+
+LATE_TOL = 0.05
+BIG_KEY = 1e9          # prio untuk "taruh di ujung antrean"
+CPU_FRAC = 0.80        # bagian CPU limit yang boleh dipakai
+WALL_FRAC = 0.80       # bagian wall-time limit yang boleh dipakai
+MARGIN = 0.30          # VM timbangan harus > (1 + MARGIN) x completion VM lain (menurut perkiraan)
+SWEEPS = 4             # putaran inversi Gauss-Seidel
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+# ============================================================================ 1. prior dari calibration.json
+# rata-rata 1/r (r = est/aktual) per 20 bin peringkat panjang task, dihitung dari conditional_table kit
+_INV_R = [0.7131, 0.7314, 0.7362, 0.7222, 0.7642, 0.7676, 0.7937, 0.8220, 0.8959, 0.9931,
+          1.0326, 1.1004, 1.0895, 1.1579, 1.1711, 1.3025, 1.3376, 1.4061, 1.4593, 1.5389]
+
+
+def prior_lengths(est):
+    """Durasi awal: est x faktor koreksi rata-rata menurut peringkat est (task pendek cenderung
+    di-overestimate, task panjang di-underestimate)."""
+    n = len(est)
+    order = sorted(range(n), key=lambda i: est[i])
+    L = [0.0] * n
+    for r, i in enumerate(order):
+        b = min(int((r + 0.5) / n * 20), 19)
+        L[i] = est[i] * _INV_R[b]
+    return L
+
+
+# ============================================================================ 2. simulator inkremental
+class Model:
+    """Jadwal = satu antrean per VM, diurutkan menurut (key, id) seperti evaluator. Statistik per VM
+    disimpan, jadi sebuah move hanya menyimulasikan ulang VM yang disentuh."""
+
+    def __init__(self, P, L, sla_mult=1.0):
+        n, m = P.n, P.m
+        self.n, self.m = n, m
+        self.pes = list(P.pes)
+        self.mips = list(P.mips)
+        self.rate = list(P.rate)
+        self.L = list(L)
+        self.et = [[L[i] / P.mips[j] for i in range(n)] for j in range(m)]
+        dl = P.deadline if P.deadline is not None else [math.inf] * n
+        self.dl = list(dl)
+        self.dlt = [d + LATE_TOL for d in dl]
+        w = P.weights
+        Mn, Cn = P.bounds["makespan_norm"], P.bounds["cost_norm"]
+        self.wM = w["makespan"] / Mn
+        self.wC = w["cost"] / Cn
+        self.wI = w["imbalance"]
+        sla = w.get("sla", 0.0) if P.deadline is not None else 0.0
+        self.wT = sla_mult * sla / n / Mn
+        self.wK = sla_mult * sla / n
+        self.lam = w.get("lambda", 3.0)
+        self.D = P.constraints.get("deadline_s")
+        self.Cmax = P.constraints.get("cost_max")
+        self.elig = [P.eligible_vms(i) for i in range(n)]
+        self.eligset = [set(e) for e in self.elig]
+
+    def set_length(self, i, x):
+        self.L[i] = x
+        for j in range(self.m):
+            self.et[j][i] = x / self.mips[j]
+
+    def sim(self, j, q):
+        """Simulasi satu VM: (completion, busy, total tardiness, jumlah task terlambat)."""
+        e = self.et[j]
+        dl = self.dl
+        dlt = self.dlt
+        tard = 0.0
+        late = 0
+        if self.pes[j] == 1:
+            t = 0.0
+            for i in q:
+                t += e[i]
+                if t > dl[i]:
+                    tard += t - dl[i]
+                    if t > dlt[i]:
+                        late += 1
+            return t, t, tard, late
+        f0 = f1 = 0.0
+        for i in q:
+            if f0 <= f1:
+                f0 += e[i]
+                t = f0
+            else:
+                f1 += e[i]
+                t = f1
+            if t > dl[i]:
+                tard += t - dl[i]
+                if t > dlt[i]:
+                    late += 1
+        return (f0 if f0 > f1 else f1), f0 + f1, tard, late
+
+    def load(self, assign, key):
+        m = self.m
+        self.assign = list(assign)
+        self.key = list(key)
+        k = self.key
+        self.q = [[] for _ in range(m)]
+        for i in sorted(range(self.n), key=lambda i: (k[i], i)):
+            self.q[assign[i]].append(i)
+        self.C = [0.0] * m
+        self.Bu = [0.0] * m
+        self.T = [0.0] * m
+        self.K = [0] * m
+        self.cost = self.sumB = self.sumT = 0.0
+        self.sumK = 0
+        for j in range(m):
+            self._put(j, self.sim(j, self.q[j]))
+        self.F = self.total()
+        return self.F
+
+    def resim(self, j):
+        self._put(j, self.sim(j, self.q[j]))
+
+    def _put(self, j, st):
+        C, busy, tard, late = st
+        b = busy / self.pes[j]
+        self.cost += (busy - self.Bu[j] * self.pes[j]) * self.rate[j]
+        self.sumB += b - self.Bu[j]
+        self.sumT += tard - self.T[j]
+        self.sumK += late - self.K[j]
+        self.C[j] = C
+        self.Bu[j] = b
+        self.T[j] = tard
+        self.K[j] = late
+
+    def total(self):
+        M = max(self.C)
+        mb = self.sumB / self.m
+        F = self.wM * M + self.wC * self.cost + self.wT * self.sumT + self.wK * self.sumK
+        if mb > 0:
+            F += self.wI * (max(self.Bu) - min(self.Bu)) / mb
+        if self.D and M > self.D:
+            F += self.lam * (M - self.D) / self.D
+        if self.Cmax and self.cost > self.Cmax:
+            F += self.lam * (self.cost - self.Cmax) / self.Cmax
+        return F
+
+    def solution(self):
+        return list(self.assign), list(self.key)
+
+    # ---- move (langsung diterapkan; kembalikan (F baru, catatan undo))
+    def _ins(self, q, i):
+        k = self.key
+        q2 = list(q)
+        insort(q2, i, key=lambda t: (k[t], t))
+        return q2
+
+    def _snap(self, j):
+        return (j, self.q[j], self.C[j], self.Bu[j] * self.pes[j], self.T[j], self.K[j])
+
+    def _restore(self, s):
+        j, q, C, busy, T, K = s
+        self.q[j] = q
+        self._put(j, (C, busy, T, K))
+
+    def move(self, i, b, nk=None):
+        """Pindahkan task i ke VM b (nk: sekalian ganti key-nya)."""
+        a = self.assign[i]
+        undo = (self._snap(a), self._snap(b), ((i, a),), (i, self.key[i]))
+        qa = list(self.q[a])
+        qa.remove(i)
+        self.q[a] = qa
+        if nk is not None:
+            self.key[i] = nk
+        self.q[b] = self._ins(self.q[b], i)
+        self._put(a, self.sim(a, qa))
+        self._put(b, self.sim(b, self.q[b]))
+        self.assign[i] = b
+        return self.total(), undo
+
+    def swap(self, i, k):
+        a, b = self.assign[i], self.assign[k]
+        undo = (self._snap(a), self._snap(b), ((i, a), (k, b)), None)
+        qa = list(self.q[a])
+        qa.remove(i)
+        qb = list(self.q[b])
+        qb.remove(k)
+        self.assign[i], self.assign[k] = b, a
+        self.q[a] = self._ins(qa, k)
+        self.q[b] = self._ins(qb, i)
+        self._put(a, self.sim(a, self.q[a]))
+        self._put(b, self.sim(b, self.q[b]))
+        return self.total(), undo
+
+    def rekey(self, i, nk):
+        a = self.assign[i]
+        undo = (self._snap(a), None, (), (i, self.key[i]))
+        qa = list(self.q[a])
+        qa.remove(i)
+        self.key[i] = nk
+        self.q[a] = self._ins(qa, i)
+        self._put(a, self.sim(a, self.q[a]))
+        return self.total(), undo
+
+    def undo(self, u):
+        sa, sb, moved, rk = u
+        if rk is not None:
+            self.key[rk[0]] = rk[1]
+        for i, src in moved:
+            self.assign[i] = src
+        self._restore(sa)
+        if sb is not None:
+            self._restore(sb)
+
+
+# ============================================================================ 3. heuristik + SA
+def mct(model, order):
+    """List scheduling: task (urut `order`) ke VM eligible dengan completion time paling kecil."""
+    free = [[0.0] * model.pes[j] for j in range(model.m)]
+    assign = [0] * model.n
+    et = model.et
+    for i in order:
+        bj, bt = 0, math.inf
+        for j in model.elig[i]:
+            f = free[j]
+            t = (f[0] if len(f) == 1 or f[0] <= f[1] else f[1]) + et[j][i]
+            if t < bt:
+                bj, bt = j, t
+        f = free[bj]
+        x = 0 if len(f) == 1 or f[0] <= f[1] else 1
+        f[x] = bt
+        assign[i] = bj
+    return assign
+
+
+def anneal(model, rng, t_stop, iters, T0, T1, p_swap=0.3, p_key=0.15, p_crit=0.3):
+    """Simulated annealing di surrogate. Move: pindah VM, tukar VM dua task, atau ubah urutan
+    (kembali ke urutan deadline / tunda ke ujung antrean). Pendinginan geometris T0 -> T1 menurut
+    iterasi atau waktu (mana yang lebih jauh)."""
+    m = model
+    n = m.n
+    cur = m.F
+    best = cur
+    best_sol = m.solution()
+    elig = m.elig
+    eligset = m.eligset
+    assign = m.assign
+    q = m.q
+    C = m.C
+    dl = m.dl
+    rnd = rng.random
+    rr = rng.randrange
+    lt0, lt1 = math.log(T0), math.log(T1)
+    t_start = time.process_time()
+    span = max(t_stop - t_start, 1e-9)
+    tprog = 0.0
+    jM = 0
+    T = T0
+    for it in range(iters):
+        if (it & 255) == 0:
+            now = time.process_time()
+            if now > t_stop:
+                break
+            tprog = (now - t_start) / span
+            jM = C.index(max(C))
+            prog = it / iters
+            T = math.exp(lt0 + (lt1 - lt0) * (prog if prog > tprog else tprog))
+        if rnd() < p_crit and q[jM]:
+            qc = q[jM]
+            i = qc[rr(len(qc))]
+        else:
+            i = rr(n)
+        r = rnd()
+        if r < p_key:
+            ck = m.key[i]
+            nk = dl[i] + BIG_KEY if ck <= dl[i] + 1.0 else dl[i]
+            if nk == ck or nk != nk:
+                continue
+            F, u = m.rekey(i, nk)
+        elif r < p_key + p_swap:
+            k = rr(n)
+            a, b = assign[i], assign[k]
+            if a == b or b not in eligset[i] or a not in eligset[k]:
+                continue
+            F, u = m.swap(i, k)
+        else:
+            e = elig[i]
+            b = e[rr(len(e))]
+            if b == assign[i]:
+                continue
+            F, u = m.move(i, b)
+        d = F - cur
+        if d <= 0 or rnd() < math.exp(-d / T):
+            cur = F
+            if F < best - 1e-12:
+                best = F
+                best_sol = m.solution()
+        else:
+            m.undo(u)
+    return best, best_sol
+
+
+# ============================================================================ 4. timbangan (probe)
+class Base:
+    """Jadwal dasar untuk menimbang: VM timbangan `p` jelas paling lambat selesai, VM `z` kosong."""
+
+    def __init__(self, assign, key, p, z):
+        self.assign, self.key, self.p, self.z = assign, key, p, z
+        self.f_obs = None
+        self.probes = []      # list task id
+        self.obs = {}         # task id -> fitness probe
+
+
+def make_base(model, assign, key, p, z, avoid):
+    """Bangun jadwal dasar dari (assign, key): kosongkan VM z, lalu beri VM p "pemberat" (task besar yang
+    bukan anggota `avoid`) sampai completion p > (1 + MARGIN) x completion VM lain."""
+    m = model
+    a = list(assign)
+    k = list(key)
+    n = m.n
+    m.load(a, k)
+    # kosongkan z: task-nya ke VM lain (bukan p) dengan completion terkecil
+    for i in list(m.q[z]):
+        cands = [j for j in m.elig[i] if j != z and j != p]
+        if not cands:
+            continue
+        b = min(cands, key=lambda j: m.C[j] + m.et[j][i])
+        m.move(i, b)
+    # task di p yang termasuk `avoid` dipindah keluar (mereka akan ditimbang di jadwal dasar ini)
+    for i in list(m.q[p]):
+        if i in avoid:
+            cands = [j for j in m.elig[i] if j != z and j != p]
+            if cands:
+                b = min(cands, key=lambda j: m.C[j] + m.et[j][i])
+                m.move(i, b)
+    # pemberat: task terbesar (yang boleh di p) sampai p dominan
+    pool = sorted((i for i in range(n) if p in m.eligset[i] and m.assign[i] != p and i not in avoid
+                   and m.assign[i] != z), key=lambda i: -m.L[i])
+    for i in pool:
+        other = max(m.C[j] for j in range(m.m) if j != p)
+        if m.C[p] > (1.0 + MARGIN) * other:
+            break
+        m.move(i, p)
+    other = max(m.C[j] for j in range(m.m) if j != p)
+    ok = m.C[p] > (1.0 + MARGIN) * other
+    return Base(list(m.assign), list(m.key), p, z), ok
+
+
+def probe_solution(base, i):
+    a = list(base.assign)
+    k = list(base.key)
+    a[i] = base.p
+    k[i] = BIG_KEY
+    return a, k
+
+
+def pred_delta(model, base, i, x):
+    """Selisih fitness prediksi (probe - dasar) bila panjang task i = x. Model harus sudah di-load dengan
+    jadwal dasar; state model dikembalikan seperti semula."""
+    old = model.L[i]
+    a = model.assign[i]
+    model.set_length(i, x)
+    model.resim(a)
+    f_base = model.total()
+    F, u = model.move(i, base.p, BIG_KEY)
+    model.undo(u)
+    model.set_length(i, old)
+    model.resim(a)
+    return F - f_base
+
+
+def invert(model, bases, lo_frac=0.05, hi_frac=20.0, sweeps=SWEEPS, prior=None):
+    """Gauss-Seidel: untuk tiap probe, cari L_i agar selisih prediksi = selisih observasi."""
+    for sw in range(sweeps):
+        change = 0.0
+        for b in bases:
+            if b.f_obs is None:
+                continue
+            model.load(b.assign, b.key)
+            for i, f in b.obs.items():
+                if f is None:
+                    continue
+                target = f - b.f_obs
+                x0 = model.L[i]
+                d0 = pred_delta(model, b, i, x0)
+                x1 = x0 * 1.1 + 1.0
+                d1 = pred_delta(model, b, i, x1)
+                for _ in range(3):  # secant (fungsi linear sepotong-sepotong)
+                    if abs(d1 - d0) < 1e-12:
+                        break
+                    x2 = x1 + (target - d1) * (x1 - x0) / (d1 - d0)
+                    ref = prior[i] if prior is not None else x0
+                    x2 = min(max(x2, lo_frac * ref), hi_frac * ref)
+                    x0, d0 = x1, d1
+                    x1 = x2
+                    d1 = pred_delta(model, b, i, x1)
+                    if abs(d1 - target) < 2e-5:
+                        break
+                old = model.L[i]
+                model.set_length(i, x1)
+                model.resim(model.assign[i])
+                change = max(change, abs(x1 - old) / max(old, 1.0))
+        if change < 0.002:
+            break
+    return model.L
+
+
+# ============================================================================ main
+def solve(problem, evaluate, rng):
+    P = problem
+    n, m = P.n, P.m
+    t0 = time.process_time()
+    w0 = time.monotonic()
+    t_end = t0 + CPU_FRAC * P.cpu_limit_s
+    w_end = w0 + WALL_FRAC * P.time_limit_s
+
+    def cpu_left():
+        return min(t_end - time.process_time(), (w_end - time.monotonic()) / 1.5)
+
+    key0 = list(P.deadline) if P.deadline is not None else [float(i) for i in range(n)]
+    prior = prior_lengths(P.est_length)
+    model = Model(P, prior)
+
+    best = {"f": math.inf, "sol": None}
+
+    def ev(sols):
+        sols = sols[:max(0, evaluate.remaining)]
+        if not sols:
+            raise BudgetExhausted()
+        out = [r.fitness for r in evaluate(sols)]
+        for s, f in zip(sols, out):
+            if f is not None and f < best["f"]:
+                best["f"], best["sol"] = f, s
+        return out
+
+    def optimise(L, secs, start=None):
+        mdl = Model(P, L)
+        a0 = mct(mdl, sorted(range(n), key=lambda i: key0[i]))
+        mdl.load(a0, key0)
+        f, sol = anneal(mdl, rng, time.process_time() + secs, 10 ** 9, 0.003, 0.00003)
+        if start is not None:
+            f2 = mdl.load(*start)
+            if f2 < f:
+                f, sol = f2, start
+        return f, sol
+
+    # ---- fase 1: jadwal awal dari prior
+    f_sur, sol0 = optimise(prior, 0.10 * cpu_left())
+    log(f"[init] surrogate {f_sur:.4f} cpu {time.process_time() - t0:.1f}s")
+    try:
+        ev([sol0])
+        log(f"[init] real {best['f']:.4f}")
+
+        # ---- fase 2: timbangan
+        vm_speed = sorted(range(m), key=lambda j: (P.mips[j] * P.pes[j], P.mips[j], j))
+        z = vm_speed[0]
+        # kelompokkan task menurut VM timbangan: VM paling lambat (1 PE) yang eligible, selain z
+        single = [j for j in vm_speed if P.pes[j] == 1 and j != z]
+        p_of = {}
+        for i in range(n):
+            js = [j for j in single if j in model.eligset[i]]
+            p_of[i] = js[0] if js else None
+        groups = {}
+        for i in range(n):
+            if p_of[i] is not None:
+                groups.setdefault(p_of[i], []).append(i)
+        unprobed = [i for i in range(n) if p_of[i] is None]
+        log(f"[probe] groups {[(p, len(v)) for p, v in groups.items()]} unprobed {len(unprobed)}")
+
+        bases = []
+        # urutan penimbangan: task besar dulu (paling berpengaruh pada makespan)
+        for p, tasks in groups.items():
+            tasks = sorted(tasks, key=lambda i: -prior[i])
+            done = set()
+            avoid = set()
+            rounds = 0
+            while len(done) < len(tasks) and rounds < 4:
+                rounds += 1
+                # putaran 1: pemberat bebas; putaran berikutnya: pemberat tidak boleh task yang belum ditimbang
+                avoid = set() if rounds == 1 else set(tasks) - done
+                b, ok = make_base(model, sol0[0], sol0[1], p, z, avoid=avoid)
+                todo = [i for i in tasks if i not in done and b.assign[i] != p]
+                if not todo:
+                    # semua sisa task menjadi pemberat: pakai pemberat lain (task yang sudah ditimbang)
+                    break
+                b.probes = todo
+                bases.append(b)
+                done |= set(todo)
+                if not ok:
+                    log(f"[probe] VM {p}: margin tidak tercapai")
+        # evaluasi semua jadwal dasar lalu probe-nya
+        for b in bases:
+            b.f_obs = ev([(b.assign, b.key)])[0]
+        for b in bases:
+            sols = [probe_solution(b, i) for i in b.probes]
+            fs = ev(sols)
+            for i, f in zip(b.probes, fs):
+                b.obs[i] = f
+        log(f"[probe] {sum(len(b.probes) for b in bases)} probe, FE {evaluate.used}, "
+            f"cpu {time.process_time() - t0:.1f}s")
+
+        # ---- fase 3: inversi
+        L = invert(Model(P, prior), bases, prior=prior)
+        log(f"[invert] cpu {time.process_time() - t0:.1f}s")
+
+        # ---- fase 4: optimasi dengan durasi hasil timbangan
+        f_sur, sol = optimise(L, 0.8 * cpu_left(), start=None)
+        fs = ev([sol])
+        log(f"[final] surrogate {f_sur:.4f} real {fs[0]} FE {evaluate.used} cpu {time.process_time() - t0:.1f}s")
+        if fs[0] is not None and fs[0] <= best["f"]:
+            return sol
+    except BudgetExhausted:
+        pass
+    return best["sol"]
+
+
+if __name__ == "__main__":
+    run(solve)

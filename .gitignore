@@ -2,3 +2,17 @@ __pycache__/
 *.pyc
 soka-kit/
 results/
+
+# output profiler (cProfile)
+*.out
+*.prof
+
+# instance sintetis, bisa dibuat ulang dengan work/make_synth.py
+work/synth/
+
+# editor / lingkungan lokal
+.vscode/
+.idea/
+.env
+.venv/
+venv/
